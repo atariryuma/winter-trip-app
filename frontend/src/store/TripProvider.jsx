@@ -181,17 +181,16 @@ export default function TripProvider({ children }) {
             const serverDays = Array.isArray(data) ? data : data?.days || [];
             // Local edits made meanwhile win; the queue schedules another refresh when it drains.
             if (pendingRef.current > 0 || generation !== writeGeneration.current) return;
+            // Event ids are row numbers: after another delete they no longer point at the
+            // events waiting in the undo window. Settling the last of those refreshes again.
+            if (pendingDeletes.current.size > 0) return;
             const snapshot = {
                 days: serverDays,
                 trips: data?.trips || [],
                 apiVersion: data?.apiVersion || 1,
                 syncedAt: Date.now(),
             };
-            const hidden = pendingDeletes.current;
-            setRawDays(hidden.size
-                ? serverDays.map((d) => ({ ...d, events: d.events.filter((e) => !hidden.has(e.id)) }))
-                    .filter((d) => d.events.length > 0)
-                : serverDays);
+            setRawDays(serverDays);
             setServerTrips(snapshot.trips);
             setApiVersion(snapshot.apiVersion);
             setSyncedAt(snapshot.syncedAt);
@@ -207,6 +206,12 @@ export default function TripProvider({ children }) {
     useEffect(() => {
         refresh();
         api.maintainCache();
+    }, [refresh]);
+
+    // Pull fresh ids/rows from the sheet once everything is written.
+    const scheduleRefresh = useCallback(() => {
+        clearTimeout(refreshTimer.current);
+        refreshTimer.current = setTimeout(refresh, 800);
     }, [refresh]);
 
     // Serialise every write: GAS rows shift on delete, so concurrent writes could hit the wrong row.
@@ -225,14 +230,11 @@ export default function TripProvider({ children }) {
             .finally(() => {
                 pendingRef.current -= 1;
                 setPending(pendingRef.current);
-                if (pendingRef.current === 0) {
-                    // Pull fresh ids/rows from the sheet once everything is written.
-                    refreshTimer.current = setTimeout(refresh, 800);
-                }
+                if (pendingRef.current === 0) scheduleRefresh();
             });
         queueRef.current = run;
         return run;
-    }, [refresh, showToast]);
+    }, [scheduleRefresh, showToast]);
 
     const findEvent = useCallback((eventId) => {
         for (const day of rawDays) {
@@ -278,22 +280,23 @@ export default function TripProvider({ children }) {
 
     const commitDelete = useCallback((eventId, { keepalive = false } = {}) => {
         const entry = pendingDeletes.current.get(eventId);
-        if (!entry) return;
+        if (!entry) return Promise.resolve(false);
         clearTimeout(entry.timer);
         pendingDeletes.current.delete(eventId);
         const { event, date } = entry;
         const request = { date, name: event.name, row: rowHint(event.id) };
-        if (keepalive) {
-            api.deleteEvent(request, { keepalive: true }).catch(() => {});
-            return;
-        }
-        enqueue(() => api.deleteEvent(request), '予定を削除できませんでした');
+        if (keepalive) return api.deleteEvent(request, { keepalive: true });
+        return enqueue(() => api.deleteEvent(request), '予定を削除できませんでした');
     }, [enqueue]);
 
     // Deletes wait a few seconds so they can be undone; flush them if the page goes away.
     useEffect(() => {
         const flushAll = () => {
-            [...pendingDeletes.current.keys()].forEach((id) => commitDelete(id, { keepalive: true }));
+            const ids = [...pendingDeletes.current.keys()];
+            if (ids.length === 0) return;
+            writeGeneration.current += 1;
+            // If the app was only in the background, the rows on screen are out of date afterwards.
+            Promise.allSettled(ids.map((id) => commitDelete(id, { keepalive: true }))).then(scheduleRefresh);
         };
         const onVisibility = () => {
             if (document.visibilityState === 'hidden') flushAll();
@@ -304,7 +307,7 @@ export default function TripProvider({ children }) {
             window.removeEventListener('pagehide', flushAll);
             document.removeEventListener('visibilitychange', onVisibility);
         };
-    }, [commitDelete]);
+    }, [commitDelete, scheduleRefresh]);
 
     const deleteEvent = useCallback((eventId) => {
         const found = findEvent(eventId);
@@ -323,10 +326,12 @@ export default function TripProvider({ children }) {
                     clearTimeout(entry.timer);
                     pendingDeletes.current.delete(eventId);
                     setRawDays((prev) => withEvent(prev, entry.date, entry.event));
+                    // Catch up on a refresh skipped while this delete was waiting
+                    if (pendingRef.current === 0) scheduleRefresh();
                 },
             },
         });
-    }, [commitDelete, findEvent, showToast]);
+    }, [commitDelete, findEvent, scheduleRefresh, showToast]);
 
     /** Delete every event of a day (a day can span several date keys). */
     const deleteDay = useCallback((day) => {

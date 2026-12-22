@@ -28,8 +28,11 @@
 npm ci
 npm run dev --workspace=frontend      # http://localhost:3000/winter-trip-app/
 npm run lint --workspace=frontend
+npm test --workspace=frontend         # 画面側の計算とバックエンド（tests/）
 npm run build --workspace=frontend    # frontend/dist/index.html（1ファイル）
 ```
+
+プルリクエストごとに GitHub Actions がテスト・lint・ビルドを確認します（公開はしません）。
 
 ## デプロイ
 

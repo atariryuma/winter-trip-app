@@ -14,6 +14,8 @@ const TRIPS_HEADER = ['id', 'title', 'startDate', 'theme', 'budget', 'createdAt'
 const DEFAULT_TRIP_ID = 'default';
 const API_VERSION = 2;
 const ITINERARY_CACHE_KEY = 'itinerary_json_v2';
+const REVISION_KEY = 'itineraryRevision';
+const LOCK_WAIT_MS = 20000;
 
 /**
  * Helper to get spreadsheet instance with fallback
@@ -165,8 +167,35 @@ function eventRowValues(values) {
     return row;
 }
 
-/** Invalidate the itinerary cache and record the time of the last edit. */
+/**
+ * Run a change to the sheets on its own. Rows are found by number, so two requests
+ * at once (two phones, or deletes sent while the app closes) could shift each
+ * other's rows and hit the wrong event.
+ */
+function withWriteLock(change) {
+    const lock = LockService.getScriptLock();
+    if (!lock.tryLock(LOCK_WAIT_MS)) {
+        return createApiResponse('error', null, { message: 'ほかの変更を保存中です。少し待ってからもう一度お試しください' });
+    }
+    try {
+        return change();
+    } finally {
+        try {
+            SpreadsheetApp.flush(); // the next request must see these rows
+        } finally {
+            lock.releaseLock();
+        }
+    }
+}
+
+/**
+ * Invalidate the itinerary cache and record the time of the last edit.
+ * The revision also rejects a copy that a slower read, begun before this edit,
+ * puts in the cache afterwards.
+ */
 function markUpdated() {
+    SpreadsheetApp.flush(); // a read that sees the new revision must also see the new rows
+    PropertiesService.getScriptProperties().setProperty(REVISION_KEY, Utilities.getUuid());
     CacheService.getScriptCache().remove(ITINERARY_CACHE_KEY);
     const timestamp = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy/MM/dd HH:mm');
     PropertiesService.getScriptProperties().setProperty('lastUpdate', timestamp);
@@ -195,32 +224,33 @@ function doGet(e) {
             case 'getPlaceAutocomplete':
                 return handleGetPlaceAutocomplete(e);
             case 'updateEvent':
-                return handleUpdateEvent(e);
+                return withWriteLock(() => handleUpdateEvent(e));
             case 'fixTimeData':
-                const fixResult = fixTimeData();
-                return createApiResponse('success', fixResult);
+                return withWriteLock(() => createApiResponse('success', fixTimeData()));
 
             case 'uploadEvents':
-                return handleUploadEvents(e);
+                return withWriteLock(() => handleUploadEvents(e));
             case 'getPackingList':
                 return createApiResponse('success', getPackingList());
             case 'updatePackingItem':
-                return handleUpdatePackingItem(e);
+                return withWriteLock(() => handleUpdatePackingItem(e));
             case 'deletePackingItem':
-                deletePackingItem(e.parameter.id);
-                return createApiResponse('success');
+                return withWriteLock(() => {
+                    deletePackingItem(e.parameter.id);
+                    return createApiResponse('success');
+                });
             case 'batchUpdatePackingItems':
-                return handleBatchUpdatePackingItems(e);
+                return withWriteLock(() => handleBatchUpdatePackingItems(e));
             case 'batchUpdateEvents':
-                return handleBatchUpdateEvents(e);
+                return withWriteLock(() => handleBatchUpdateEvents(e));
             case 'addEvent':
-                return handleAddEvent(e);
+                return withWriteLock(() => handleAddEvent(e));
             case 'deleteEvent':
-                return handleDeleteEvent(e);
+                return withWriteLock(() => handleDeleteEvent(e));
             case 'deleteEventsByDate':
-                return handleDeleteEventsByDate(e);
+                return withWriteLock(() => handleDeleteEventsByDate(e));
             case 'moveEvent':
-                return handleMoveEvent(e);
+                return withWriteLock(() => handleMoveEvent(e));
             case 'getStaticMap':
                 return handleGetStaticMap(e);
             case 'getRouteMap':
@@ -250,19 +280,19 @@ function doPost(e) {
         // Route incremental update APIs
         switch (action) {
             case 'batchUpdateEvents':
-                return handleBatchUpdateEvents(e);
+                return withWriteLock(() => handleBatchUpdateEvents(e));
             case 'addEvent':
-                return handleAddEvent(e);
+                return withWriteLock(() => handleAddEvent(e));
             case 'batchUpdatePackingItems':
-                return handleBatchUpdatePackingItems(e);
+                return withWriteLock(() => handleBatchUpdatePackingItems(e));
             case 'uploadEvents':
-                return handleUploadEvents(e);
+                return withWriteLock(() => handleUploadEvents(e));
             case 'saveTrip':
-                return handleSaveTrip(e);
+                return withWriteLock(() => handleSaveTrip(e));
             case 'deleteTrip':
-                return handleDeleteTrip(e);
+                return withWriteLock(() => handleDeleteTrip(e));
             case 'renameDates':
-                return handleRenameDates(e);
+                return withWriteLock(() => handleRenameDates(e));
         }
 
         // The old "save the whole itinerary" fallback was removed: it rewrote every
@@ -353,8 +383,7 @@ function fixTimeData() {
         }
     }
 
-    // Clear cache
-    CacheService.getScriptCache().remove(ITINERARY_CACHE_KEY);
+    markUpdated();
 
     return {
         fixed: fixedCount,
@@ -474,10 +503,12 @@ function parseCSV(csvString) {
  */
 function getItineraryData() {
     const cache = CacheService.getScriptCache();
+    // Read before the sheet: an edit made while we read changes it.
+    const revision = PropertiesService.getScriptProperties().getProperty(REVISION_KEY) || '';
 
     try {
-        const cached = cache.get(ITINERARY_CACHE_KEY);
-        if (cached) return JSON.parse(cached);
+        const cached = JSON.parse(cache.get(ITINERARY_CACHE_KEY));
+        if (cached && cached.revision === revision) return cached.result;
     } catch (e) { }
 
     const eventsSheet = getSpreadsheet().getSheetByName(EVENTS_SHEET);
@@ -597,7 +628,7 @@ function getItineraryData() {
     };
 
     try {
-        cache.put(ITINERARY_CACHE_KEY, JSON.stringify(result), 3600);
+        cache.put(ITINERARY_CACHE_KEY, JSON.stringify({ revision, result }), 3600);
     } catch (e) { }
 
     return result;

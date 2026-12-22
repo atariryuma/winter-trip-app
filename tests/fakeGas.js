@@ -95,7 +95,7 @@ export const eventRow = (date, name, extra = {}) => {
 };
 
 /** Load backend/Code.js with in-memory Google services. */
-export const loadBackend = ({ events = [], trips = [], packing = null, globals = {} } = {}) => {
+export const loadBackend = ({ events = [], trips = [], packing = null, onFlush = () => {}, globals = {} } = {}) => {
     const sheets = { events: new FakeSheet([EVENTS_HEADER, ...events]) };
     if (trips.length > 0) {
         sheets.trips = new FakeSheet([['id', 'title', 'startDate', 'theme', 'budget', 'createdAt'], ...trips]);
@@ -115,7 +115,7 @@ export const loadBackend = ({ events = [], trips = [], packing = null, globals =
     const context = vm.createContext({
         Date,
         console,
-        SpreadsheetApp: { getActiveSpreadsheet: () => spreadsheet, openById: () => spreadsheet, flush: () => {} },
+        SpreadsheetApp: { getActiveSpreadsheet: () => spreadsheet, openById: () => spreadsheet, flush: () => onFlush() },
         PropertiesService: {
             getScriptProperties: () => ({
                 getProperty: (k) => properties.get(k) ?? null,

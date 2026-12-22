@@ -387,24 +387,28 @@ function handleUploadEvents(e) {
 
         // Header row skipped; the first 12 columns follow EVENTS_HEADER.
         const dataRows = rows.slice(1)
-            .filter(row => row[0])
-            .map(row => eventRowValues([...row.slice(0, EVENT_COLS - 1), tripId || row[EVENT_COLS - 1] || '']));
+            .filter(row => row[0].trim())
+            .map(row => {
+                // Rows may stop early: the trip id still belongs in the last column
+                const values = Array.from({ length: EVENT_COLS }, (_, c) => row[c] || '');
+                if (tripId) values[EVENT_COLS - 1] = tripId;
+                return eventRowValues(values);
+            });
 
-        if (tripId) {
-            // Replace only this trip's events
-            const existing = readEventRows(sheet);
-            const mine = [];
-            existing.forEach((row, i) => { if (tripIdOf(row) === tripId) mine.push(i); });
-            deleteEventRows(sheet, mine);
-            if (dataRows.length > 0) {
-                sheet.getRange(sheet.getLastRow() + 1, 1, dataRows.length, EVENT_COLS).setValues(dataRows);
-            }
-        } else {
-            // Legacy: replace everything
-            const lastRow = sheet.getLastRow();
-            if (lastRow > 1) sheet.getRange(2, 1, lastRow - 1, EVENT_COLS).clearContent();
-            if (dataRows.length > 0) sheet.getRange(2, 1, dataRows.length, EVENT_COLS).setValues(dataRows);
+        // A file in another layout must not wipe the events it was meant to replace.
+        if (dataRows.length === 0) {
+            return createApiResponse('error', null, { message: '日付の入った予定がCSVにありません。今の予定はそのままです' });
         }
+
+        // Write first, remove the old rows after: a failure half way leaves
+        // duplicates, which can be tidied up, instead of lost events.
+        const old = [];
+        readEventRows(sheet).forEach((row, i) => { if (!tripId || tripIdOf(row) === tripId) old.push(i); });
+        const firstRow = sheet.getLastRow() + 1;
+        const missing = firstRow + dataRows.length - 1 - sheet.getMaxRows();
+        if (missing > 0) sheet.insertRowsAfter(sheet.getMaxRows(), missing);
+        sheet.getRange(firstRow, 1, dataRows.length, EVENT_COLS).setValues(dataRows);
+        deleteEventRows(sheet, old);
 
         markUpdated();
 

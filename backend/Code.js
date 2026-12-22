@@ -112,6 +112,14 @@ function timeCell(value) {
     return /^\d{1,2}:\d{2}$/.test(s) ? "'" + s : s;
 }
 
+/**
+ * Cell value for free text. Sheets parses what it is given as if it were typed:
+ * "0123" would lose its zero, "+81-90-…" and "=…" become formulas, "1/2" a date.
+ */
+function textCell(value) {
+    return typeof value === 'string' && value !== '' ? "'" + value : value;
+}
+
 function tripIdOf(row) {
     return toString(row[12]) || DEFAULT_TRIP_ID;
 }
@@ -159,10 +167,16 @@ function deleteEventRows(sheet, indexes) {
 function eventRowValues(values) {
     const row = [];
     for (let c = 0; c < EVENT_COLS; c++) row.push(values[c] === undefined || values[c] === null ? '' : values[c]);
-    row[0] = dateCell(row[0]);
-    row[4] = timeCell(row[4]);
-    row[5] = timeCell(row[5]);
-    return row;
+    return row.map((value, c) => {
+        if (c === 0) return dateCell(value);
+        if (c === 4 || c === 5) return timeCell(value);
+        return textCell(value);
+    });
+}
+
+/** Normalise one packing row for writing: id, name, category and assignee are text. */
+function packingRowValues(row) {
+    return row.map((value, c) => ([0, 1, 2, 4].includes(c) ? textCell(value) : value));
 }
 
 /** Invalidate the itinerary cache and record the time of the last edit. */
@@ -304,9 +318,9 @@ function fixTimeData() {
             if (cell instanceof Date) {
                 // Convert Date to HH:MM format using JST
                 fixedCount++;
-                return Utilities.formatDate(cell, 'Asia/Tokyo', 'HH:mm');
+                return timeCell(Utilities.formatDate(cell, 'Asia/Tokyo', 'HH:mm'));
             }
-            return cell;
+            return timeCell(cell);
         });
     });
 
@@ -324,9 +338,9 @@ function fixTimeData() {
             const month = cell.getMonth() + 1;
             const day = cell.getDate();
             dateFixedCount++;
-            return [`${month}/${day}`];
+            return [dateCell(`${month}/${day}`)];
         }
-        return row;
+        return [dateCell(cell)]; // rewriting it as plain text would drop its year
     });
 
     dateRange.setValues(fixedDates);
@@ -344,9 +358,9 @@ function fixTimeData() {
                 if (cell instanceof Date) {
                     const month = cell.getMonth() + 1;
                     const day = cell.getDate();
-                    return [`${month}/${day}`];
+                    return [dateCell(`${month}/${day}`)];
                 }
-                return row;
+                return [dateCell(cell)];
             });
 
             daysDateRange.setValues(fixedDaysDates);
@@ -1077,7 +1091,7 @@ function updateEventField(date, eventName, field, value) {
 
     for (let i = 0; i < data.length; i++) {
         if (dateKey(data[i][0]) === date && toString(data[i][3]) === eventName) {
-            eventsSheet.getRange(i + 2, colIndex).setValue(value);
+            eventsSheet.getRange(i + 2, colIndex).setValue(textCell(value));
             markUpdated();
             return { success: true };
         }
@@ -1431,7 +1445,7 @@ function handleSaveTrip(e) {
         const ids = lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, 1).getValues().map(r => toString(r[0])) : [];
         const index = ids.indexOf(id);
         const createdAt = index === -1 ? new Date() : sheet.getRange(index + 2, 6).getValue();
-        const row = [id, trip.title, trip.startDate ? dateCell(trip.startDate) : '', trip.theme || 'auto', Number(trip.budget) || 0, createdAt];
+        const row = [textCell(id), textCell(String(trip.title)), trip.startDate ? dateCell(trip.startDate) : '', trip.theme || 'auto', Number(trip.budget) || 0, createdAt];
 
         if (index === -1) sheet.appendRow(row);
         else sheet.getRange(index + 2, 1, 1, TRIPS_HEADER.length).setValues([row]);
@@ -1571,12 +1585,12 @@ function handleBatchUpdatePackingItems(e) {
 
         // 3. Batch write: Write all existing data back in single call
         if (modified && allData.length > 0) {
-            sheet.getRange(2, 1, allData.length, 7).setValues(allData);
+            sheet.getRange(2, 1, allData.length, 7).setValues(allData.map(packingRowValues));
         }
 
         // 4. Batch append: Append all new rows in single call
         if (rowsToAppend.length > 0) {
-            sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, 7).setValues(rowsToAppend);
+            sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, 7).setValues(rowsToAppend.map(packingRowValues));
         }
 
         return createApiResponse('success', {
@@ -1645,9 +1659,9 @@ function updatePackingItem(item) {
     ];
 
     if (rowIndex !== -1) {
-        sheet.getRange(rowIndex, 1, 1, 7).setValues([rowData]);
+        sheet.getRange(rowIndex, 1, 1, 7).setValues([packingRowValues(rowData)]);
     } else {
-        sheet.appendRow(rowData);
+        sheet.appendRow(packingRowValues(rowData));
     }
 
     return {
